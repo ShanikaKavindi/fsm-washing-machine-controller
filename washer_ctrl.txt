@@ -1,0 +1,225 @@
+// Automatic Washing Machine Controller
+// FSM-based controller with three-procedure style
+// Target: 100 MHz operation
+
+module washer_ctrl #(
+    parameter T_WASH = 10,        // Wash duration cycles
+    parameter T_SPIN_MAX = 12,    // Max spin duration cycles
+    parameter N_REWASH = 3,       // Number of wash-drain cycles
+    parameter CNT_WIDTH = 8       // Counter bit width
+)(
+    // Clock and Reset
+    input  logic clk,
+    input  logic rstn,            // Async active-low reset
+    
+    // Control Inputs
+    input  logic start,
+    input  logic cancel,
+    input  logic door_open,
+    
+    // Sensor Inputs
+    input  logic water_full,
+    input  logic drained,
+    input  logic dry_sensor,
+    
+    // Control Outputs
+    output logic water_fill,
+    output logic motor_wash,
+    output logic motor_spin,
+    output logic drain,
+    output logic fault,
+    output logic done            // Asserted when wash cycle completes
+);
+
+    // State definitions
+    typedef enum logic [2:0] {
+        IDLE_S    = 3'b000,
+        FILL_S    = 3'b001,
+        WASH_S    = 3'b010,
+        DRAIN_1_S = 3'b011,
+        SPIN_S    = 3'b100,
+        DRAIN_2_S = 3'b101,
+        FAULT_S   = 3'b110
+    } state_t;
+
+    state_t state, next_state;
+
+    // Internal signals
+    logic [CNT_WIDTH-1:0] rewash_count;  // Counts wash-drain cycles
+    logic cnt_en, cnt_reset;
+    logic cnt_done;
+    logic [CNT_WIDTH-1:0] cnt_max;
+
+    // Counter instantiation
+    counter #(.WIDTH(CNT_WIDTH)) u_counter (
+        .clk(clk),
+        .rstn(rstn),
+        .en(cnt_en),
+        .reset_count(cnt_reset),
+        .max_count(cnt_max),
+        .done(cnt_done)
+    );
+
+    // =========================================================
+    // PROCEDURE 1: State Register (Sequential)
+    // =========================================================
+    always_ff @(posedge clk or negedge rstn) begin
+        if (!rstn)
+            state <= IDLE_S;
+        else
+            state <= next_state;
+    end
+
+    // =========================================================
+    // PROCEDURE 2: Rewash Counter (Sequential)
+    // =========================================================
+    always_ff @(posedge clk or negedge rstn) begin
+        if (!rstn) begin
+            rewash_count <= '0;
+        end else begin
+            case (state)
+                IDLE_S: rewash_count <= '0;
+                DRAIN_1_S: begin
+                    if (drained && rewash_count < N_REWASH)
+                        rewash_count <= rewash_count + 1'b1;
+                end
+                default: ;
+            endcase
+            // Reset on cancel
+            if (cancel)
+                rewash_count <= '0;
+        end
+    end
+
+    // =========================================================
+    // PROCEDURE 3: Next State Logic (Combinational)
+    // =========================================================
+    always_comb begin
+        // Default: stay in current state
+        next_state = state;
+
+        // Cancel has highest priority (except in IDLE)
+        if (cancel && state != IDLE_S) begin
+            next_state = IDLE_S;
+        end
+        // Door open fault (in any non-idle state)
+        else if (door_open && state != IDLE_S) begin
+            next_state = FAULT_S;
+        end
+        else begin
+            case (state)
+                IDLE_S: begin
+                    if (start && !door_open)
+                        next_state = FILL_S;
+                end
+
+                FILL_S: begin
+                    if (water_full)
+                        next_state = WASH_S;
+                end
+
+                WASH_S: begin
+                    if (cnt_done)
+                        next_state = DRAIN_1_S;
+                end
+
+                DRAIN_1_S: begin
+                    if (drained) begin
+                        if (rewash_count < N_REWASH - 1)
+                            next_state = FILL_S;  // More rewash cycles
+                        else
+                            next_state = SPIN_S;  // Done with rewash
+                    end
+                end
+
+                SPIN_S: begin
+                    if (cnt_done || dry_sensor)
+                        next_state = DRAIN_2_S;
+                end
+
+                DRAIN_2_S: begin
+                    if (drained)
+                        next_state = IDLE_S;
+                end
+
+                FAULT_S: begin
+                    if (!door_open)
+                        next_state = IDLE_S;  // Clear fault when door closed
+                end
+
+                default: next_state = IDLE_S;
+            endcase
+        end
+    end
+
+    // =========================================================
+    // PROCEDURE 3 (cont.): Output Logic (Combinational)
+    // =========================================================
+    always_comb begin
+        // Default outputs
+        water_fill = 1'b0;
+        motor_wash = 1'b0;
+        motor_spin = 1'b0;
+        drain      = 1'b0;
+        fault      = 1'b0;
+        done       = 1'b0;
+        cnt_en     = 1'b0;
+        cnt_reset  = 1'b0;
+        cnt_max    = '0;
+
+        case (state)
+            IDLE_S: begin
+                cnt_reset = 1'b1;  // Keep counter reset in idle
+            end
+
+            FILL_S: begin
+                water_fill = 1'b1;
+                cnt_reset  = 1'b1;  // Prepare counter for wash
+            end
+
+            WASH_S: begin
+                motor_wash = 1'b1;
+                cnt_en     = 1'b1;
+                cnt_max    = T_WASH[CNT_WIDTH-1:0];
+            end
+
+            DRAIN_1_S: begin
+                drain     = 1'b1;
+                cnt_reset = 1'b1;  // Reset counter for next stage
+            end
+
+            SPIN_S: begin
+                motor_spin = 1'b1;
+                cnt_en     = 1'b1;
+                cnt_max    = T_SPIN_MAX[CNT_WIDTH-1:0];
+            end
+
+            DRAIN_2_S: begin
+                drain     = 1'b1;
+                cnt_reset = 1'b1;
+                // Assert done when transitioning to IDLE
+                if (drained)
+                    done = 1'b1;
+            end
+
+            FAULT_S: begin
+                fault     = 1'b1;
+                cnt_reset = 1'b1;
+            end
+
+            default: ;
+        endcase
+
+        // Override: Cancel sets all outputs to zero
+        if (cancel) begin
+            water_fill = 1'b0;
+            motor_wash = 1'b0;
+            motor_spin = 1'b0;
+            drain      = 1'b0;
+            fault      = 1'b0;
+            done       = 1'b0;
+            cnt_reset  = 1'b1;
+        end
+    end
+
+endmodule
